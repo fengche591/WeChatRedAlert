@@ -5,7 +5,17 @@ function Get-Signal([string]$Title,[string]$Body,[string]$Target) {
     if ($Body -cmatch '^(?:[^\r\n]{1,80}[:：]\s*)?\[(?:微信)?红包\]') {return 'candidate'}
     return 'group'
 }
+function Get-WindowState([array]$Processes) {
+    if (!$Processes.Count) {return 'offline'}
+    foreach($item in $Processes){if($item.MainWindowHandle -ne [IntPtr]::Zero){return 'window'}}
+    return 'no-main-window'
+}
 if ($SelfTest) {
+    if((Get-WindowState @()) -ne 'offline'){throw 'offline check'}
+    $hidden=[pscustomobject]@{MainWindowHandle=[IntPtr]::Zero}
+    $visible=[pscustomobject]@{MainWindowHandle=[IntPtr]133174}
+    if((Get-WindowState @($hidden)) -ne 'no-main-window'){throw 'hidden check'}
+    if((Get-WindowState @($hidden,$visible)) -ne 'window'){throw 'window check'}
     $tests=@(
         @('test','小王: [微信红包]恭喜发财','candidate'),
         @('test','[红包]','candidate'),
@@ -18,7 +28,7 @@ if ($SelfTest) {
     foreach($case in $tests){
         if((Get-Signal $case[0] $case[1] 'test') -ne $case[2]){throw 'classification failed'}
     }
-    "PASS $($tests.Count)"
+    "PASS $($tests.Count+3)"
     return
 }
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -42,7 +52,7 @@ $errors=0
 $checks=0
 function Write-ProbeEvent($label) {Write-Output ("{0:HH:mm:ss} {1}" -f (Get-Date),$label)}
 do {
-    $window=if(!(Get-Process Weixin -ErrorAction SilentlyContinue)){'offline'}elseif(Get-Process Weixin | Where-Object MainWindowHandle){'window'}else{'no-main-window'}
+    $window=Get-WindowState @(Get-Process Weixin -ErrorAction SilentlyContinue)
     if($state -ne $window){Write-ProbeEvent $window;$state=$window}
     $stamp=0
     foreach($file in [IO.Directory]::EnumerateFiles($folder,'message_*.db*')){
