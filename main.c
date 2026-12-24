@@ -16,9 +16,9 @@ static wchar_t groups[3][81] = {L"test"}, ini[MAX_PATH], exe[MAX_PATH];
 static BOOL paused, sound, flash, autostart, showPopup = TRUE, testing;
 static UINT duration = 10, taskbar;
 static NOTIFYICONDATA nid;
-static HFONT normal, bold, small;
+static HFONT normal, bold, small, cardFont;
 static COLORREF red = RGB(201, 55, 39), ink = RGB(41, 40, 41);
-enum { CARD_W = 64, CARD_H = 40 };
+enum { CARD_W = 160, CARD_H = 64 };
 static const wchar_t caption[] = L"AA";
 static void notify(LPCWSTR group, BOOL demo);
 #include "listener.h"
@@ -81,6 +81,20 @@ static void stack(void) {
       y -= 10;
     }
 }
+static void paintCard(HDC dc) {
+  RECT bounds = {0, 0, CARD_W, CARD_H};
+  int saved = SaveDC(dc);
+  SelectObject(dc, GetStockObject(DC_BRUSH));
+  SelectObject(dc, GetStockObject(DC_PEN));
+  SetDCBrushColor(dc, RGB(43, 43, 43));
+  SetDCPenColor(dc, RGB(78, 78, 78));
+  RoundRect(dc, 0, 0, CARD_W, CARD_H, 16, 16);
+  SetBkMode(dc, TRANSPARENT);
+  SelectObject(dc, cardFont);
+  SetTextColor(dc, RGB(255, 255, 255));
+  DrawText(dc, caption, -1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+  RestoreDC(dc, saved);
+}
 static LRESULT CALLBACK cardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   Card *c = (Card *)GetWindowLongPtr(h, GWLP_USERDATA);
   if (m == WM_NCCREATE) {
@@ -96,13 +110,7 @@ static LRESULT CALLBACK cardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_PAINT: {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
-    SetBkMode(dc, TRANSPARENT);
-    RECT bounds;
-    GetClientRect(h, &bounds);
-    HGDIOBJ old = SelectObject(dc, bold);
-    SetTextColor(dc, red);
-    DrawText(dc, caption, -1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
-    SelectObject(dc, old);
+    paintCard(dc);
     EndPaint(h, &ps);
     return 0;
   }
@@ -171,7 +179,7 @@ static void notify(LPCWSTR group, BOOL demo) {
                           NULL, NULL, NULL, c);
   if (c->win) {
     SetWindowRgn(
-        c->win, CreateRoundRectRgn(0, 0, CARD_W + 1, CARD_H + 1, 14, 14), TRUE);
+        c->win, CreateRoundRectRgn(0, 0, CARD_W + 1, CARD_H + 1, 16, 16), TRUE);
     stack();
     SetTimer(c->win, 1, 100, NULL);
   }

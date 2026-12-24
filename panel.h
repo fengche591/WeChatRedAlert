@@ -198,10 +198,26 @@ static int tests(void) {
   GetWindowRect(cards[0].win, &first);
   GetWindowRect(cards[1].win, &bounds);
   GetWindowText(cards[0].win, label, 32);
-  if (wcscmp(label, L"AA") || first.right - first.left != 64 ||
-      first.bottom - first.top != 40 || bounds.bottom >= first.top ||
+  if (wcscmp(label, L"AA") || first.right - first.left != 160 ||
+      first.bottom - first.top != 64 || bounds.bottom >= first.top ||
       bounds.right != first.right)
     return 22;
+  HDC screen = GetDC(NULL), dc = CreateCompatibleDC(screen);
+  HBITMAP bitmap = CreateCompatibleBitmap(screen, CARD_W, CARD_H);
+  HGDIOBJ old = SelectObject(dc, bitmap);
+  paintCard(dc);
+  int whites = 0;
+  for (int y = 12; y < CARD_H - 12; y++)
+    for (int x = 45; x < CARD_W - 45; x++)
+      if (GetPixel(dc, x, y) == RGB(255, 255, 255))
+        whites++;
+  BOOL dark = GetPixel(dc, 15, 20) == RGB(43, 43, 43);
+  SelectObject(dc, old);
+  DeleteObject(bitmap);
+  DeleteDC(dc);
+  ReleaseDC(NULL, screen);
+  if (!dark || whites < 20)
+    return 24;
   notify(L"test", TRUE);
   SendMessage(cards[2].win, WM_RBUTTONUP, 0, 0);
   if (cards[2].win)
@@ -262,6 +278,8 @@ int main(int argc, char **argv) {
   normal = font(16, 400);
   small = font(14, 400);
   bold = font(20, 700);
+  cardFont = CreateFont(-26, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                        CLEARTYPE_QUALITY, 0, L"Segoe UI");
   nid.hIcon = icon();
   WNDCLASS wc = {.lpfnWndProc = panelProc,
                  .hInstance = GetModuleHandle(NULL),
