@@ -13,7 +13,7 @@
 
 static HWND panel;
 static wchar_t groups[3][81] = {L"test"}, ini[MAX_PATH], exe[MAX_PATH];
-static BOOL paused, sound, flash, autostart, showPopup = TRUE, testing;
+static BOOL paused, sound, flash, showPopup = TRUE, testing;
 static UINT duration = 10, taskbar;
 static NOTIFYICONDATA nid;
 static HFONT normal, bold, small, cardFont;
@@ -24,7 +24,6 @@ static void notify(LPCWSTR group, BOOL demo);
 #include "listener.h"
 #define TRAY (WM_APP + 10)
 #define CFG L"RedAlert"
-#define RUN L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 static LPCWSTR keys[] = {L"group1", L"group2", L"group3"};
 static HFONT font(int px, int weight) {
   return CreateFont(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
@@ -53,7 +52,9 @@ static void reveal(void) {
   if (!GetDlgItem(panel, 10))
     layout();
   update();
-  ShowWindow(panel, SW_RESTORE);
+  ShowWindow(panel, SW_SHOWNORMAL);
+  if (!IsWindowVisible(panel) || IsIconic(panel))
+    ShowWindow(panel, SW_RESTORE);
   SetForegroundWindow(panel);
 }
 static void hidePanel(void) {
@@ -194,15 +195,9 @@ static void loadConfig(void) {
   sound = !!GetPrivateProfileInt(CFG, L"sound", 0, ini);
   flash = !!GetPrivateProfileInt(CFG, L"flash", 0, ini);
   showPopup = !!GetPrivateProfileInt(CFG, L"popup", 1, ini);
-  wchar_t run[MAX_PATH + 8], cmd[MAX_PATH + 8];
-  DWORD size = sizeof(run);
-  swprintf(cmd, _countof(cmd), L"\"%ls\" /tray", exe);
-  autostart = RegGetValue(HKEY_CURRENT_USER, RUN, CFG, RRF_RT_REG_SZ, NULL, run,
-                          &size) == ERROR_SUCCESS &&
-              !wcsicmp(run, cmd);
 }
 static BOOL saveConfig(void) {
-  wchar_t names[3][81], seconds[16], cmd[MAX_PATH + 8];
+  wchar_t names[3][81], seconds[16];
   int count = 0;
   for (int i = 0; i < 3; i++) {
     GetDlgItemText(panel, 10 + i, names[i], 81);
@@ -221,8 +216,7 @@ static BOOL saveConfig(void) {
   UINT sec = GetDlgItemInt(panel, 13, &numeric, FALSE);
   BOOL popup = IsDlgButtonChecked(panel, 14),
        beep = IsDlgButtonChecked(panel, 15);
-  BOOL blink = IsDlgButtonChecked(panel, 16),
-       startup = IsDlgButtonChecked(panel, 17);
+  BOOL blink = IsDlgButtonChecked(panel, 16);
   if (!count || !numeric || sec < 1 || sec > 600 || !(popup || beep || blink))
     return FALSE;
   HANDLE f = CreateFile(ini, GENERIC_WRITE, 0, NULL, CREATE_NEW,
@@ -242,15 +236,6 @@ static BOOL saveConfig(void) {
       !WritePrivateProfileString(CFG, L"flash", blink ? L"1" : L"0", ini) ||
       !WritePrivateProfileString(CFG, L"popup", popup ? L"1" : L"0", ini))
     return FALSE;
-  if (startup != autostart) {
-    swprintf(cmd, _countof(cmd), L"\"%ls\" /tray", exe);
-    if (startup) {
-      if (RegSetKeyValue(HKEY_CURRENT_USER, RUN, CFG, REG_SZ, cmd,
-                         (wcslen(cmd) + 1) * 2))
-        return FALSE;
-    } else if (RegDeleteKeyValue(HKEY_CURRENT_USER, RUN, CFG))
-      return FALSE;
-  }
   loadConfig();
   resetMonitor();
   return TRUE;

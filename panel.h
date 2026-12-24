@@ -16,11 +16,11 @@ static void layout(void) {
     SendMessage(e, EM_SETLIMITTEXT, 80, 0);
   }
   control(L"STATIC", L"提醒方式", 0, 0, 22, 194, 130, 30, bold);
-  LPCWSTR labels[] = {L"右下角弹窗", L"系统提示音", L"任务栏闪烁", L"开机启动"};
-  BOOL values[] = {showPopup, sound, flash, autostart};
-  for (int i = 0; i < 4; i++) {
+  LPCWSTR labels[] = {L"右下角弹窗", L"系统提示音", L"任务栏闪烁"};
+  BOOL values[] = {showPopup, sound, flash};
+  for (int i = 0; i < 3; i++) {
     control(L"BUTTON", labels[i], BS_AUTOCHECKBOX | WS_TABSTOP, 14 + i,
-            24 + i * 105, 231, 103, 24, small);
+            24 + i * 138, 231, 103, 24, small);
     CheckDlgButton(panel, 14 + i, values[i]);
   }
   control(L"STATIC", L"停留", 0, 0, 24, 271, 42, 24, normal);
@@ -229,9 +229,27 @@ static int tests(void) {
   SendMessage(panel, WM_COMMAND, 21, 0);
   return 0;
 }
+static BOOL launchWeixin(void) {
+  int argc = 0;
+  LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  BOOL ok = FALSE;
+  if (argv && argc == 3) {
+    LPCWSTR name = wcsrchr(argv[2], L'\\');
+    if (name && !wcsicmp(name, L"\\Weixin.exe") && argv[2][1] == L':' &&
+        argv[2][2] == L'\\') {
+      ok = (INT_PTR)ShellExecuteW(NULL, L"open", argv[2], L"--scene=desktop",
+                                  NULL, SW_SHOWNORMAL) > 32;
+    }
+  }
+  if (argv)
+    LocalFree(argv);
+  return ok;
+}
 int main(int argc, char **argv) {
   testing = argc > 1 && !strcmp(argv[1], "/test");
-  BOOL hidden = argc > 1 && !strcmp(argv[1], "/tray");
+  // Forward every desktop click to Weixin, even if the tray is already running.
+  if (argc > 1 && !strcmp(argv[1], "/wechat") && !launchWeixin())
+    return 25;
   // Bound the working set on Windows systems that allow hard limits.
   SetProcessWorkingSetSizeEx(GetCurrentProcess(), 512 * 1024, 19 * 1024 * 1024,
                              QUOTA_LIMITS_HARDWS_MIN_DISABLE |
@@ -257,8 +275,6 @@ int main(int argc, char **argv) {
   if (!testing) {
     HANDLE single = CreateMutex(NULL, FALSE, L"Local\\RedAlertLite.v1");
     if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
-      if (!hidden)
-        PostMessage(FindWindow(L"RedAlertPanel", NULL), WM_COMMAND, 23, 0);
       return 0;
     }
   }
@@ -313,10 +329,11 @@ int main(int argc, char **argv) {
   if (!testing)
     tray(NIM_ADD);
   SetTimer(panel, 1, 500, NULL);
-  if (!hidden && !testing)
-    reveal();
+
   int result = 0;
   if (testing) {
+    if (IsWindowVisible(panel))
+      return 26;
     result = tests();
     SetTimer(panel, 2, 3000, NULL);
   }
@@ -333,6 +350,12 @@ int main(int argc, char **argv) {
       hidePanel();
       if (GetDlgItem(panel, 10))
         result = 15;
+      SendMessage(panel, TRAY, 1, WM_LBUTTONUP);
+      if (!IsWindowVisible(panel) || !GetDlgItem(panel, 10))
+        result = 27;
+      SendMessage(panel, WM_CLOSE, 0, 0);
+      if (IsWindowVisible(panel))
+        result = 28;
       break;
     }
     if (!IsWindowVisible(panel) || !IsDialogMessage(panel, &msg)) {
