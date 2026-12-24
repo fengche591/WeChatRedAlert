@@ -1,3 +1,4 @@
+#define COBJMACROS
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
@@ -42,8 +43,8 @@ static HICON icon(void) {
 }
 static void tray(DWORD cmd) {
   wcscpy(nid.szTip, paused           ? L"红包提醒 · 已暂停"
-                    : FAILED(health) ? L"红包提醒 · 通知接口不可用"
-                                     : L"红包提醒 · 系统通知诊断中");
+                    : FAILED(health) ? L"红包提醒 · 等待微信会话列表"
+                                     : L"红包提醒 · 会话摘要监测中");
   Shell_NotifyIcon(cmd, &nid);
 }
 static void layout(void), update(void);
@@ -59,32 +60,6 @@ static void hidePanel(void) {
   HWND child;
   while ((child = GetWindow(panel, GW_CHILD)))
     DestroyWindow(child);
-}
-static BOOL CALLBACK findWX(HWND h, LPARAM param) {
-  DWORD pid = 0;
-  GetWindowThreadProcessId(h, &pid);
-  wchar_t title[16];
-  GetWindowText(h, title, 16);
-  if (wcscmp(title, L"微信") && wcscmp(title, L"WeChat"))
-    return TRUE;
-  HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (!p)
-    return TRUE;
-  DWORD len = MAX_PATH;
-  wchar_t path[MAX_PATH];
-  BOOL ok = QueryFullProcessImageName(p, 0, path, &len);
-  CloseHandle(p);
-  if (!ok)
-    return TRUE;
-  wchar_t *name = wcsrchr(path, L'\\');
-  if (!name || wcsicmp(name, L"\\Weixin.exe"))
-    return TRUE;
-  if (IsWindowVisible(h)) {
-    ShowWindowAsync(h, SW_RESTORE);
-    SetForegroundWindow(h);
-  } else
-    ShellExecute(panel, L"open", path, NULL, NULL, SW_SHOWNORMAL);
-  return FALSE;
 }
 typedef struct {
   HWND win;
@@ -161,8 +136,8 @@ static LRESULT CALLBACK cardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (!(LOWORD(l) > 284 && HIWORD(l) < 40)) {
       if (c->demo)
         reveal();
-      else if (EnumWindows(findWX, 0))
-        reveal();
+      else
+        jumpTo(c->group);
     }
     DestroyWindow(h);
     return 0;
@@ -273,6 +248,7 @@ static BOOL saveConfig(void) {
       return FALSE;
   }
   loadConfig();
+  resetMonitor();
   return TRUE;
 }
 #include "panel.h"

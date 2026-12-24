@@ -1,219 +1,286 @@
-// x64 Windows Runtime ABI. Slots 0..5 are IInspectable.
-// Use the installed combase.dll so the portable app has no runtime dependency.
-typedef void *Obj;
-typedef HRESULT(WINAPI *Call)(Obj, ...);
-#define METHOD(o, i) ((*(Call **)(o))[i])
-#define CALL(o, i, ...) METHOD(o, i)(o, __VA_ARGS__)
-static void drop(Obj o) {
-  if (o)
-    METHOD(o, 2)(o);
-}
-static HRESULT(WINAPI *initRT)(int);
-static void(WINAPI *endRT)(void);
-static HRESULT(WINAPI *makeStr)(LPCWSTR, UINT, Obj *);
-static LPCWSTR(WINAPI *rawStr)(Obj, UINT *);
-static HRESULT(WINAPI *freeStr)(Obj);
-static HRESULT(WINAPI *factory)(Obj, const GUID *, Obj *);
-static Obj listener, op, info;
-static const GUID statics = {0xff6123cf,
-                             0x4386,
-                             0x4aa3,
-                             {0xb7, 0x3d, 0xb8, 0x04, 0xe5, 0xb6, 0x3b, 0x23}};
-static const GUID asyncInfo = {0x36, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
-static BOOL rt;
-static HRESULT connectRT(void) {
-  HMODULE m = LoadLibraryW(L"combase.dll");
-  if (!m)
-    return E_FAIL;
-#define LOAD(x, n)                                                             \
-  if (!(x = (void *)GetProcAddress(m, n)))                                     \
-  return E_FAIL
-  LOAD(initRT, "RoInitialize");
-  LOAD(endRT, "RoUninitialize");
-  LOAD(factory, "RoGetActivationFactory");
-  LOAD(makeStr, "WindowsCreateString");
-  LOAD(rawStr, "WindowsGetStringRawBuffer");
-  LOAD(freeStr, "WindowsDeleteString");
-  HRESULT h = initRT(0);
-  if (FAILED(h))
-    return h;
-  rt = TRUE;
-  const wchar_t cls[] =
-      L"Windows.UI.Notifications.Management.UserNotificationListener";
-  Obj name = NULL, f = NULL;
-  h = makeStr(cls, _countof(cls) - 1, &name);
-  if (SUCCEEDED(h))
-    h = factory(name, &statics, &f);
-  if (SUCCEEDED(h))
-    h = CALL(f, 6, &listener);
-  drop(f);
-  freeStr(name);
-  return h;
-}
-static void releaseOp(void) {
-  drop(info);
-  drop(op);
-  op = info = NULL;
-}
-static void disconnectRT(void) {
-  releaseOp();
-  drop(listener);
-  if (rt)
-    endRT();
-}
-static ULONGLONG nowFile(void) {
-  FILETIME t;
-  GetSystemTimeAsFileTime(&t);
-  return ((ULONGLONG)t.dwHighDateTime << 32) | t.dwLowDateTime;
-}
-static ULONGLONG since, started;
-static struct Seen {
-  UINT id;
-  ULONGLONG date;
-} seen[512];
-static unsigned nextSeen, queries, wxCount, matched, hits;
+#include <oleacc.h>
+static HRESULT health = E_PENDING;
+static unsigned queries, matched, hits, muted, markers, changes, rows;
 static SYSTEMTIME lastHit;
-static HRESULT health;
-static BOOL fresh(UINT id, ULONGLONG date) {
-  if (date <= since)
-    return FALSE;
-  for (int i = 0; i < 512; i++)
-    if (seen[i].id == id && seen[i].date == date)
-      return FALSE;
-  seen[nextSeen++ % 512] = (struct Seen){id, date};
-  return TRUE;
-}
-static BOOL marker(LPCWSTR s) {
-  while (*s == L' ')
-    s++;
-  return !wcsncmp(s, L"[微信红包]", 6) || !wcsncmp(s, L"[红包]", 4);
-}
-static BOOL packet(LPCWSTR body) {
-  if (marker(body))
-    return TRUE;
-  size_t n = wcscspn(body, L":：\r\n");
-  return n > 0 && n <= 80 && (body[n] == L':' || body[n] == L'：') &&
-         marker(body + n + 1);
-}
+static HWND wx;
+static IAccessible *sessions;
+static ULONGLONG retry;
+static BOOL busy, probeOnly;
+typedef struct {
+  ULONGLONG fingerprint;
+  BOOL found, packet, muted;
+} Preview;
+static Preview prior[3];
+static BOOL primed;
+
 static int groupIndex(LPCWSTR title) {
   for (int i = 0; i < 3; i++)
-    if (groups[i][0] && !wcscmp(groups[i], title))
+    if (*groups[i] && !wcscmp(title, groups[i]))
       return i;
   return -1;
 }
-static BOOL isWX(Obj u) {
-  Obj app = NULL, display = NULL, name = NULL;
-  BOOL ok = FALSE;
-  if (SUCCEEDED(CALL(u, 7, &app)) && app && SUCCEEDED(CALL(app, 8, &display)) &&
-      display && SUCCEEDED(CALL(display, 6, &name)) && name) {
-    LPCWSTR s = rawStr(name, NULL);
-    ok =
-        !wcscmp(s, L"微信") || !wcsicmp(s, L"WeChat") || !wcsicmp(s, L"Weixin");
-  }
-  freeStr(name);
-  drop(display);
-  drop(app);
-  return ok;
+static BOOL packet(LPCWSTR text) {
+  // A group preview starts with the sender. Do not match ordinary mentions.
+  size_t n = wcscspn(text, L":：\r\n");
+  if (!n || n > 100 || (text[n] != L':' && text[n] != L'：'))
+    return FALSE;
+  text += n + 1;
+  while (*text == ' ')
+    text++;
+  return !wcsncmp(text, L"[微信红包]", 6);
 }
-static void inspectToast(Obj u) {
-  UINT id = 0, count = 0;
-  ULONGLONG date = 0;
-  if (FAILED(CALL(u, 9, &date)) || date <= since || FAILED(CALL(u, 8, &id)) ||
-      !fresh(id, date) || !isWX(u))
+static int parseRow(LPCWSTR s, Preview *p) {
+  LPCWSTR sep = wcschr(s, '\n');
+  if (!sep || sep - s > 81)
+    return -1;
+  size_t n = sep - s;
+  if (n && s[n - 1] == '\r')
+    n--;
+  if (!n || n > 80)
+    return -1;
+  wchar_t name[81];
+  wmemcpy(name, s, n);
+  name[n] = 0;
+  int g = groupIndex(name);
+  if (g < 0)
+    return -1;
+  LPCWSTR body = sep + 1;
+  // Retain only a change token, never the preview, sender or message.
+  ULONGLONG token = 14695981039346656037ULL;
+  // Ignore trailing mute / pin flags. Include preview and its time line.
+  int breaks = 0;
+  for (LPCWSTR q = body; *q; q++) {
+    if (*q == '\n' && ++breaks == 2)
+      break;
+    token = (token ^ *q) * 1099511628211ULL;
+  }
+  *p = (Preview){token, TRUE, packet(body), wcsstr(body, L"免打扰") != NULL};
+  return g;
+}
+static BOOL currentMinute(LPCWSTR text) {
+  SYSTEMTIME st;
+  GetLocalTime(&st);
+  wchar_t tm[10];
+  swprintf(tm, 10, L"\n%02u:%02u", st.wHour, st.wMinute);
+  return wcsstr(text, tm) != NULL;
+}
+static BOOL advance(int g, Preview p, BOOL recent) {
+  Preview old = prior[g];
+  prior[g] = p;
+  if (!primed || old.fingerprint == p.fingerprint)
+    return FALSE;
+  if (old.found)
+    changes++;
+  return p.packet && (old.found || recent);
+}
+static void applyPreview(int g, Preview p, BOOL recent) {
+  if (advance(g, p, recent)) {
+    hits++;
+    GetLocalTime(&lastHit);
+    if (!probeOnly)
+      notify(groups[g], testing);
+  }
+}
+static VARIANT selfID(void) {
+  VARIANT v;
+  VariantInit(&v);
+  v.vt = VT_I4;
+  return v;
+}
+static void releaseList(void) {
+  if (sessions)
+    IAccessible_Release(sessions);
+  sessions = NULL;
+}
+static void resetMonitor(void) {
+  ZeroMemory(prior, sizeof(prior));
+  primed = FALSE;
+  retry = 0;
+}
+static BOOL CALLBACK locate(HWND h, LPARAM unused) {
+  WCHAR title[32];
+  GetWindowTextW(h, title, 32);
+  if (wcscmp(title, L"微信") && wcscmp(title, L"WeChat"))
+    return TRUE;
+  DWORD pid;
+  GetWindowThreadProcessId(h, &pid);
+  HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!p)
+    return TRUE;
+  wchar_t path[MAX_PATH];
+  DWORD n = MAX_PATH;
+  BOOL ok = QueryFullProcessImageNameW(p, 0, path, &n);
+  CloseHandle(p);
+  if (!ok || !wcsrchr(path, 92) ||
+      _wcsicmp(wcsrchr(path, 92) + 1, L"Weixin.exe"))
+    return TRUE;
+  if (!FindWindowExW(h, NULL, L"MMUIRenderSubWindowHW", NULL))
+    return TRUE;
+  wx = h;
+  return FALSE;
+}
+static LONG roleOf(IAccessible *a, VARIANT id) {
+  VARIANT r;
+  VariantInit(&r);
+  LONG role = 0;
+  if (SUCCEEDED(IAccessible_get_accRole(a, id, &r)) && r.vt == VT_I4)
+    role = r.lVal;
+  VariantClear(&r);
+  return role;
+}
+// Only walk the tree on attachment. Skip message histories and unrelated lists.
+static void findSessions(IAccessible *a, int depth, int *budget) {
+  if (depth > 36 || --*budget < 0)
     return;
-  wxCount++;
-  Obj note = NULL, visual = NULL, bindings = NULL;
-  // IUserNotification.Notification -> INotification.Visual -> Bindings
-  if (SUCCEEDED(CALL(u, 6, &note)) && note &&
-      SUCCEEDED(CALL(note, 8, &visual)) && visual &&
-      SUCCEEDED(CALL(visual, 8, &bindings)) && bindings &&
-      SUCCEEDED(CALL(bindings, 7, &count))) {
-    for (UINT j = 0; j < count; j++) {
-      Obj b = NULL, lines = NULL;
-      UINT len = 0;
-      int g = -1;
-      BOOL hit = FALSE;
-      if (SUCCEEDED(CALL(bindings, 6, j, &b)) && b &&
-          SUCCEEDED(CALL(b, 11, &lines)) && lines &&
-          SUCCEEDED(CALL(lines, 7, &len))) {
-        for (UINT i = 0; i < len; i++) {
-          Obj line = NULL, str = NULL;
-          if (SUCCEEDED(CALL(lines, 6, i, &line)) && line &&
-              SUCCEEDED(CALL(line, 6, &str)) && str) {
-            if (!i)
-              g = groupIndex(rawStr(str, NULL));
-            else if (g >= 0 && packet(rawStr(str, NULL)))
-              hit = TRUE;
-          }
-          freeStr(str);
-          drop(line);
-          if (g < 0 || hit)
-            break;
-        }
+  VARIANT id = selfID();
+  LONG role = roleOf(a, id);
+  if (role == ROLE_SYSTEM_LIST) {
+    BSTR name = NULL;
+    if (SUCCEEDED(IAccessible_get_accName(a, id, &name)) && name &&
+        (!wcscmp(name, L"会话") || !wcscmp(name, L"会话列表"))) {
+      sessions = a;
+      IAccessible_AddRef(a);
+    }
+    SysFreeString(name);
+    return;
+  }
+  if (role == ROLE_SYSTEM_LISTITEM || role == ROLE_SYSTEM_TEXT ||
+      role == ROLE_SYSTEM_STATICTEXT)
+    return;
+  LONG count = 0;
+  if (FAILED(IAccessible_get_accChildCount(a, &count)) || count <= 0)
+    return;
+  for (LONG j = 0; j < count && !sessions && *budget > 0; j += 16) {
+    VARIANT chunk[16] = {0};
+    LONG got = 0;
+    if (FAILED(AccessibleChildren(a, j, min(count - j, 16), chunk, &got)) ||
+        !got)
+      break;
+    for (LONG k = 0; k < got; k++) {
+      IAccessible *b = NULL;
+      if (!sessions && chunk[k].vt == VT_DISPATCH &&
+          SUCCEEDED(IDispatch_QueryInterface(chunk[k].pdispVal,
+                                             &IID_IAccessible, (void **)&b))) {
+        findSessions(b, depth + 1, budget);
+        IAccessible_Release(b);
       }
-      drop(lines);
-      drop(b);
-      if (g >= 0) {
-        matched++;
-        if (hit) {
-          hits++;
-          GetLocalTime(&lastHit);
-          notify(groups[g], FALSE);
-        }
-        break;
-      }
+      VariantClear(&chunk[k]);
     }
   }
-  drop(bindings);
-  drop(visual);
-  drop(note);
 }
-// Poll without blocking the tray message loop. Never clear system
-// notifications.
-static HRESULT poll(void) {
-  if (!listener)
-    return health;
-  int access = 0, status = 0;
-  HRESULT h;
-  if (!op) {
-    h = CALL(listener, 7, &access);
-    if (FAILED(h))
-      return h;
-    if (access != 1)
-      return E_ACCESSDENIED;
-    h = CALL(listener, 10, 1, &op);
-    if (FAILED(h) || !op)
-      return FAILED(h) ? h : E_FAIL;
-    started = GetTickCount64();
-    h = CALL(op, 0, &asyncInfo, &info);
-    if (FAILED(h)) {
-      releaseOp();
-      return h;
-    }
-  }
-  h = CALL(info, 7, &status);
-  if (SUCCEEDED(h) && !status && GetTickCount64() - started < 5000)
-    return S_FALSE;
-  if (FAILED(h) || status != 1) {
-    releaseOp();
-    return FAILED(h) ? h : E_FAIL;
-  }
-  Obj list = NULL;
-  UINT n = 0;
-  h = CALL(op, 8, &list);
-  if (SUCCEEDED(h) && list) {
-    h = CALL(list, 7, &n);
-    if (SUCCEEDED(h)) {
-      queries++;
-      for (UINT i = 0; i < n; i++) {
-        Obj u = NULL;
-        if (SUCCEEDED(CALL(list, 6, i, &u)) && u)
-          inspectToast(u);
-        drop(u);
+static BOOL attach(void) {
+  if (sessions && IsWindow(wx))
+    return TRUE;
+  releaseList();
+  wx = NULL;
+  if (GetTickCount64() < retry)
+    return FALSE;
+  retry = GetTickCount64() + 3000;
+  EnumWindows(locate, 0);
+  if (!wx)
+    return FALSE;
+  IAccessible *root = NULL;
+  if (FAILED(AccessibleObjectFromWindow(wx, OBJID_CLIENT, &IID_IAccessible,
+                                        (void **)&root)))
+    return FALSE;
+  int budget = 800;
+  findSessions(root, 0, &budget);
+  IAccessible_Release(root);
+  return sessions != NULL;
+}
+static HRESULT scanRows(LPCWSTR jump) {
+  if (!attach())
+    return E_FAIL;
+  LONG count = 0;
+  if (FAILED(IAccessible_get_accChildCount(sessions, &count)) || count < 1)
+    return E_FAIL;
+  Preview snapshot[3] = {0};
+  BOOL recent[3] = {0};
+  int found[3] = {0};
+  IAccessible *target = NULL;
+  int targets = 0;
+  LONG total = 0;
+  for (LONG j = 0; j < min(count, 128); j += 16) {
+    VARIANT chunk[16] = {0};
+    LONG got = 0;
+    if (FAILED(
+            AccessibleChildren(sessions, j, min(16, count - j), chunk, &got)) ||
+        !got)
+      break;
+    for (LONG i = 0; i < got; i++) {
+      IAccessible *item = NULL;
+      if (chunk[i].vt == VT_DISPATCH &&
+          SUCCEEDED(IDispatch_QueryInterface(
+              chunk[i].pdispVal, &IID_IAccessible, (void **)&item))) {
+        BSTR s = NULL;
+        if (SUCCEEDED(IAccessible_get_accName(item, selfID(), &s)) && s) {
+          total++;
+          Preview p;
+          int g = parseRow(s, &p);
+          if (g >= 0) {
+            found[g]++;
+            snapshot[g] = p;
+            recent[g] = currentMinute(s);
+            if (jump && !wcscmp(groups[g], jump) &&
+                roleOf(item, selfID()) == ROLE_SYSTEM_LISTITEM) {
+              targets++;
+              if (!target) {
+                target = item;
+                IAccessible_AddRef(target);
+              }
+            }
+          }
+        }
+        SysFreeString(s);
+        IAccessible_Release(item);
       }
+      VariantClear(&chunk[i]);
     }
   }
-  drop(list);
-  releaseOp();
-  return h;
+  if (jump) {
+    HRESULT hr = E_FAIL;
+    if (targets == 1)
+      hr = IAccessible_accDoDefaultAction(target, selfID());
+    if (target)
+      IAccessible_Release(target);
+    return hr;
+  }
+  if (!total)
+    return E_FAIL;
+  rows = total;
+  queries++;
+  matched = markers = muted = 0;
+  for (int g = 0; g < 3; g++)
+    if (found[g] == 1) {
+      Preview p = snapshot[g];
+      matched++;
+      markers += p.packet;
+      muted += p.muted;
+      applyPreview(g, p, recent[g]);
+    }
+  primed = TRUE;
+  return S_OK;
+}
+static HRESULT poll(void) {
+  if (busy)
+    return health;
+  busy = TRUE;
+  HRESULT hr = scanRows(NULL);
+  if (FAILED(hr)) {
+    releaseList();
+    matched = markers = muted = rows = 0;
+  }
+  busy = FALSE;
+  return hr;
+}
+static void jumpTo(LPCWSTR group) {
+  if (!IsWindow(wx))
+    return;
+  ShowWindowAsync(wx, SW_RESTORE);
+  SetForegroundWindow(wx);
+  if (!busy) {
+    busy = TRUE;
+    scanRows(group);
+    busy = FALSE;
+  }
 }

@@ -29,36 +29,35 @@ static void layout(void) {
   SetDlgItemInt(panel, 13, duration, FALSE);
   control(L"STATIC", L"秒  ·  1 至 600 秒，悬停暂停", 0, 0, 138, 271, 290, 24,
           normal);
-  control(L"STATIC", L"通知诊断", 0, 0, 22, 313, 180, 32, bold);
+  control(L"STATIC", L"微信会话监测", 0, 0, 22, 313, 180, 32, bold);
   control(L"STATIC", L"", SS_NOPREFIX, 18, 24, 351, 413, 70, small);
   control(L"STATIC",
-          L"免打扰群尚未验证。微信未发系统通知时无法提醒。\n点击真实提醒尝试唤"
-          L"起微信，需手动选择群聊。",
+          L"请把微信停留在聊天列表，可最小化到任务栏。\n仅识别最新摘要，快速刷"
+          L"屏可能漏报。",
           0, 19, 24, 422, 414, 49, small);
   control(L"BUTTON", L"模拟弹窗", WS_TABSTOP, 20, 24, 486, 105, 36, normal);
   control(L"BUTTON", L"暂停", WS_TABSTOP, 21, 140, 486, 94, 36, normal);
   control(L"BUTTON", L"保存并收起", WS_TABSTOP, 22, 280, 486, 148, 36, normal);
 }
 static void update(void) {
-  wchar_t s[384], recent[64] = L"尚未识别到红包标记";
+  wchar_t s[384], recent[64] = L"启动时跳过已有红包";
   if (hits)
     swprintf(recent, 64, L"最近标记 %02d:%02d:%02d", lastHit.wHour,
              lastHit.wMinute, lastHit.wSecond);
   PROCESS_MEMORY_COUNTERS pm = {sizeof(pm)};
   GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof(pm));
-  const wchar_t *state = paused                     ? L"已暂停"
-                         : health == E_ACCESSDENIED ? L"无通知读取权限"
-                         : FAILED(health)           ? L"接口异常"
-                         : queries                  ? L"仅检查系统通知"
-                                                    : L"正在连接";
-  wchar_t err[32] = L"";
-  if (FAILED(health))
-    swprintf(err, 32, L"  0x%08lX", (unsigned long)health);
+  int active = 0;
+  for (int i = 0; i < 3; i++)
+    active += !!groups[i][0];
+  const wchar_t *state = paused              ? L"已暂停"
+                         : FAILED(health)    ? L"等待读取微信"
+                         : matched == active ? L"已找到监控群"
+                                             : L"部分群不可见";
   swprintf(s, 384,
-           L"%ls%ls   ·   查询 %u 次   ·   工作集 %.1f MiB\n微信通知 %u   /   "
-           L"群名匹配 %u   /   红包标记 %u\n%ls",
-           state, err, queries, pm.WorkingSetSize / 1048576.0, wxCount, matched,
-           hits, recent);
+           L"%ls  ·  扫描 %u 次  ·  工作集 %.1f MiB\n匹配 %u/%d 群    免打扰 "
+           L"%u    当前红包摘要 %u\n新提醒 %u  ·  %ls",
+           state, queries, pm.WorkingSetSize / 1048576.0, matched, active,
+           muted, markers, hits, recent);
   SetDlgItemText(panel, 18, s);
   SetDlgItemText(panel, 21, paused ? L"继续" : L"暂停");
 }
@@ -73,7 +72,7 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     SetBkColor((HDC)w, RGB(255, 255, 255));
     return (LRESULT)GetStockObject(WHITE_BRUSH);
   case WM_TIMER:
-    if (!paused) {
+    if (!paused && !testing) {
       HRESULT prev = health;
       health = poll();
       if (FAILED(prev) != FAILED(health))
@@ -118,8 +117,7 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case 21:
       paused = !paused;
-      since = nowFile();
-      releaseOp();
+      resetMonitor();
       tray(NIM_MODIFY);
       update();
       break;
@@ -153,15 +151,23 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProc(h, m, w, l);
 }
 static int tests(void) {
-  if (!packet(L"[微信红包] 恭喜") || !packet(L"张三：[红包]") ||
-      packet(L"抢红包") || packet(L"领取了[红包]"))
+  Preview a, b;
+  if (parseRow(L"test\n小明: [微信红包] 恭喜发财\n22:24\n消息免打扰\n", &a) !=
+          0 ||
+      !a.muted || !a.packet)
     return 1;
-  if (groupIndex(L"test") != 0 || groupIndex(L"Test") != -1 ||
-      groupIndex(L"test2") != -1 || groupIndex(L"") != -1)
+  if (parseRow(L"Test\n小明: [微信红包]", &b) != -1 ||
+      parseRow(L"test2\n小明: [微信红包]", &b) != -1 ||
+      packet(L"小王：有人发[微信红包]") || packet(L"抢红包") ||
+      packet(L"[微信红包]"))
     return 2;
-  since = 5;
-  if (fresh(3, 5) || !fresh(3, 6) || fresh(3, 6) || !fresh(3, 7))
+  if (parseRow(L"test\n小明: 你好", &b) != 0 || b.packet || advance(0, a, TRUE))
     return 3;
+  primed = TRUE;
+  if (advance(0, a, TRUE) || advance(0, b, TRUE) || !advance(0, a, TRUE) ||
+      advance(0, a, TRUE))
+    return 16;
+  resetMonitor();
   if (duration != 10 || sound || flash || !showPopup)
     return 4;
   SetDlgItemText(panel, 11, L"中文测试群");
@@ -172,8 +178,18 @@ static int tests(void) {
   SetDlgItemInt(panel, 13, 1, FALSE);
   if (!saveConfig() || groupIndex(L"中文测试群") != 1 || duration != 1)
     return 6;
-  since = nowFile();
-  notify(L"test", TRUE);
+  applyPreview(0, b, FALSE);
+  primed = TRUE;
+  if (cards[0].win || hits)
+    return 19;
+  applyPreview(0, a, TRUE);
+  applyPreview(0, a, TRUE);
+  if (!cards[0].win || cards[1].win || hits != 1)
+    return 20;
+  Preview flags;
+  if (parseRow(L"test\n小明: [微信红包] 恭喜发财\n22:24\n", &flags) != 0 ||
+      flags.fingerprint != a.fingerprint)
+    return 21;
   notify(L"中文测试群", TRUE);
   if (!cards[0].win || !cards[1].win || GetForegroundWindow() == cards[0].win)
     return 7;
@@ -191,6 +207,24 @@ int main(int argc, char **argv) {
   SetProcessWorkingSetSizeEx(GetCurrentProcess(), 512 * 1024, 19 * 1024 * 1024,
                              QUOTA_LIMITS_HARDWS_MIN_DISABLE |
                                  QUOTA_LIMITS_HARDWS_MAX_ENABLE);
+  if (argc > 1 && !strcmp(argv[1], "/probe")) {
+    probeOnly = TRUE;
+    CoInitialize(NULL);
+    for (int i = 0; i < 8; i++) {
+      DWORD start = GetTickCount();
+      health = poll();
+      PROCESS_MEMORY_COUNTERS pm = {sizeof(pm)};
+      GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof(pm));
+      printf("minimized=%d attached=%d rows=%u matched=%u muted=%u markers=%u "
+             "changed=%u hits=%u ms=%lu ws=%zu\n",
+             IsIconic(wx), !!sessions, rows, matched, muted, markers, changes,
+             hits, GetTickCount() - start, pm.WorkingSetSize);
+      Sleep(500);
+    }
+    releaseList();
+    CoUninitialize();
+    return queries ? 0 : 18;
+  }
   if (!testing) {
     HANDLE single = CreateMutex(NULL, FALSE, L"Local\\RedAlertLite.v1");
     if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -230,7 +264,7 @@ int main(int argc, char **argv) {
   DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
   RECT r = {0, 0, 452, 545};
   AdjustWindowRect(&r, style, FALSE);
-  panel = CreateWindow(L"RedAlertPanel", L"红包提醒  ·  诊断版", style,
+  panel = CreateWindow(L"RedAlertPanel", L"红包提醒  ·  会话摘要版", style,
                        CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
                        r.bottom - r.top, NULL, NULL, NULL, NULL);
   if (!panel)
@@ -243,8 +277,8 @@ int main(int argc, char **argv) {
   nid.uID = 1;
   nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
   nid.uCallbackMessage = TRAY;
-  since = nowFile();
-  health = connectRT();
+  if (FAILED(CoInitialize(NULL)))
+    return 17;
   if (!testing)
     tray(NIM_ADD);
   SetTimer(panel, 1, 500, NULL);
@@ -263,7 +297,7 @@ int main(int argc, char **argv) {
         result = 9;
       if (cards[1].win)
         result = 14;
-      if (!queries || FAILED(health))
+      if (hits != 1)
         result = 10;
       hidePanel();
       if (GetDlgItem(panel, 10))
@@ -279,6 +313,7 @@ int main(int argc, char **argv) {
     DeleteFile(ini);
   else
     tray(NIM_DELETE);
-  disconnectRT();
+  releaseList();
+  CoUninitialize();
   return result;
 }
