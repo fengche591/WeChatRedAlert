@@ -35,7 +35,7 @@ static void layout(void) {
           L"请把微信停留在聊天列表，可最小化到任务栏。\n仅识别最新摘要，快速刷"
           L"屏可能漏报。",
           0, 19, 24, 422, 414, 49, small);
-  control(L"BUTTON", L"模拟弹窗", WS_TABSTOP, 20, 24, 486, 105, 36, normal);
+  control(L"BUTTON", L"预览 AA", WS_TABSTOP, 20, 24, 486, 105, 36, normal);
   control(L"BUTTON", L"暂停", WS_TABSTOP, 21, 140, 486, 94, 36, normal);
   control(L"BUTTON", L"保存并收起", WS_TABSTOP, 22, 280, 486, 148, 36, normal);
 }
@@ -89,7 +89,7 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       GetCursorPos(&p);
       HMENU menu = CreatePopupMenu();
       AppendMenu(menu, MF_STRING, 23, L"设置与诊断");
-      AppendMenu(menu, MF_STRING, 20, L"模拟弹窗");
+      AppendMenu(menu, MF_STRING, 20, L"预览 AA");
       AppendMenu(menu, MF_STRING, 21, paused ? L"继续监控" : L"暂停监控");
       AppendMenu(menu, MF_SEPARATOR, 0, NULL);
       AppendMenu(menu, MF_STRING, 24, L"退出");
@@ -193,6 +193,19 @@ static int tests(void) {
   notify(L"中文测试群", TRUE);
   if (!cards[0].win || !cards[1].win || GetForegroundWindow() == cards[0].win)
     return 7;
+  RECT first, bounds;
+  wchar_t label[32];
+  GetWindowRect(cards[0].win, &first);
+  GetWindowRect(cards[1].win, &bounds);
+  GetWindowText(cards[0].win, label, 32);
+  if (wcscmp(label, L"AA") || first.right - first.left != 64 ||
+      first.bottom - first.top != 40 || bounds.bottom >= first.top ||
+      bounds.right != first.right)
+    return 22;
+  notify(L"test", TRUE);
+  SendMessage(cards[2].win, WM_RBUTTONUP, 0, 0);
+  if (cards[2].win)
+    return 23;
   SendMessage(cards[0].win, WM_MOUSEMOVE, 0, 0);
   SendMessage(panel, WM_COMMAND, 21, 0);
   if (!paused)

@@ -17,8 +17,9 @@ static BOOL paused, sound, flash, autostart, showPopup = TRUE, testing;
 static UINT duration = 10, taskbar;
 static NOTIFYICONDATA nid;
 static HFONT normal, bold, small;
-static COLORREF red = RGB(201, 55, 39), ink = RGB(41, 40, 41),
-                grey = RGB(102, 100, 98);
+static COLORREF red = RGB(201, 55, 39), ink = RGB(41, 40, 41);
+enum { CARD_W = 64, CARD_H = 40 };
+static const wchar_t caption[] = L"AA";
 static void notify(LPCWSTR group, BOOL demo);
 #include "listener.h"
 #define TRAY (WM_APP + 10)
@@ -74,24 +75,18 @@ static void stack(void) {
   int y = a.bottom - 16;
   for (int i = 0; i < 6; i++)
     if (cards[i].win) {
-      y -= 106;
-      SetWindowPos(cards[i].win, HWND_TOPMOST, a.right - 344, y, 328, 106,
-                   SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      y -= CARD_H;
+      SetWindowPos(cards[i].win, HWND_TOPMOST, a.right - CARD_W - 16, y, CARD_W,
+                   CARD_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
       y -= 10;
     }
-}
-static void draw(HDC dc, HFONT f, COLORREF c, LPCWSTR t, int x, int y, int w) {
-  RECT r = {x, y, x + w, y + 32};
-  SelectObject(dc, f);
-  SetTextColor(dc, c);
-  DrawText(dc, t, -1, &r, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 static LRESULT CALLBACK cardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   Card *c = (Card *)GetWindowLongPtr(h, GWLP_USERDATA);
   if (m == WM_NCCREATE) {
     SetWindowLongPtr(h, GWLP_USERDATA,
                      (LONG_PTR)((CREATESTRUCT *)l)->lpCreateParams);
-    return TRUE;
+    return DefWindowProc(h, m, w, l);
   }
   if (!c)
     return DefWindowProc(h, m, w, l);
@@ -102,11 +97,12 @@ static LRESULT CALLBACK cardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     SetBkMode(dc, TRANSPARENT);
-    DrawIconEx(dc, 13, 12, nid.hIcon, 24, 24, 0, NULL, DI_NORMAL);
-    draw(dc, small, red, c->demo ? L"模拟提醒" : L"微信红包", 44, 15, 200);
-    draw(dc, normal, grey, L"×", 298, 10, 24);
-    draw(dc, bold, ink, c->group, 18, 40, 290);
-    draw(dc, normal, grey, L"收到一个新红包", 18, 73, 290);
+    RECT bounds;
+    GetClientRect(h, &bounds);
+    HGDIOBJ old = SelectObject(dc, bold);
+    SetTextColor(dc, red);
+    DrawText(dc, caption, -1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    SelectObject(dc, old);
     EndPaint(h, &ps);
     return 0;
   }
@@ -133,12 +129,11 @@ static LRESULT CALLBACK cardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return 0;
   }
   case WM_LBUTTONUP:
-    if (!(LOWORD(l) > 284 && HIWORD(l) < 40)) {
-      if (c->demo)
-        reveal();
-      else
-        jumpTo(c->group);
-    }
+    if (!c->demo)
+      jumpTo(c->group);
+    DestroyWindow(h);
+    return 0;
+  case WM_RBUTTONUP:
     DestroyWindow(h);
     return 0;
   case WM_DESTROY:
@@ -172,10 +167,11 @@ static void notify(LPCWSTR group, BOOL demo) {
       .demo = demo, .left = duration * 1000ULL, .last = GetTickCount64()};
   wcscpy(c->group, group);
   c->win = CreateWindowEx(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                          L"RedCard", L"", WS_POPUP, 0, 0, 328, 106, NULL, NULL,
-                          NULL, c);
+                          L"RedCard", caption, WS_POPUP, 0, 0, CARD_W, CARD_H,
+                          NULL, NULL, NULL, c);
   if (c->win) {
-    SetWindowRgn(c->win, CreateRoundRectRgn(0, 0, 329, 107, 18, 18), TRUE);
+    SetWindowRgn(
+        c->win, CreateRoundRectRgn(0, 0, CARD_W + 1, CARD_H + 1, 14, 14), TRUE);
     stack();
     SetTimer(c->win, 1, 100, NULL);
   }
