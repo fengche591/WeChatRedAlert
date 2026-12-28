@@ -14,6 +14,9 @@ int main(int argc,char **argv){
   if(argc!=2 || strcmp(argv[1],"--scene=desktop"))return 2;
   WCHAR path[MAX_PATH];GetModuleFileNameW(NULL,path,MAX_PATH);
   wcscpy(wcsrchr(path,92)+1,L"started.txt");
+  WCHAR dir[MAX_PATH];GetCurrentDirectoryW(MAX_PATH,dir);
+  WCHAR expected[MAX_PATH];wcscpy(expected,path);*wcsrchr(expected,92)=0;
+  if(_wcsicmp(dir,expected))return 4;
   FILE *out=_wfopen(path,L"a");if(!out)return 3;
   fputs("wechat\n",out);fclose(out);return 0;
 }
@@ -33,7 +36,13 @@ function Assert-LaunchCount($count){
   throw 'Weixin launch not forwarded'
 }
 $argsForShortcut='/wechat "'+$stub+'"'
-$primary=Start-Process $binary -WindowStyle Hidden -ArgumentList $argsForShortcut -PassThru
+$link=Join-Path $testDir 'WeChat.lnk'
+$shell=New-Object -ComObject WScript.Shell
+$shortcut=$shell.CreateShortcut($link)
+$shortcut.TargetPath=$binary
+$shortcut.Arguments=$argsForShortcut
+$shortcut.Save()
+$primary=Start-Process $link -WindowStyle Hidden -PassThru
 try{
   Assert-LaunchCount 1
   Start-Sleep -Seconds 2

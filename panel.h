@@ -150,7 +150,13 @@ static LRESULT CALLBACK panelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   return DefWindowProc(h, m, w, l);
 }
+static BOOL desktopScene(const char *arg) {
+  return !strcmp(arg, "--scene=desktop");
+}
 static int tests(void) {
+  if (!desktopScene("--scene=desktop") || desktopScene("/tray") ||
+      desktopScene(""))
+    return 29;
   Preview a, b;
   if (parseRow(L"test\n小明: [微信红包] 恭喜发财\n22:24\n消息免打扰\n", &a) !=
           0 ||
@@ -229,26 +235,92 @@ static int tests(void) {
   SendMessage(panel, WM_COMMAND, 21, 0);
   return 0;
 }
-static BOOL launchWeixin(void) {
-  int argc = 0;
-  LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  BOOL ok = FALSE;
-  if (argv && argc == 3) {
-    LPCWSTR name = wcsrchr(argv[2], L'\\');
-    if (name && !wcsicmp(name, L"\\Weixin.exe") && argv[2][1] == L':' &&
-        argv[2][2] == L'\\') {
-      ok = (INT_PTR)ShellExecuteW(NULL, L"open", argv[2], L"--scene=desktop",
-                                  NULL, SW_SHOWNORMAL) > 32;
-    }
+typedef struct {
+  LPCWSTR path;
+  HWND main;
+  LONGLONG area;
+} ExistingClient;
+
+static BOOL CALLBACK findExistingClient(HWND h, LPARAM data) {
+  ExistingClient *client = (ExistingClient *)data;
+  WCHAR title[32], path[MAX_PATH];
+  GetWindowTextW(h, title, 32);
+  if (wcscmp(title, L"微信") && wcscmp(title, L"WeChat"))
+    return TRUE;
+  DWORD pid = 0, n = MAX_PATH;
+  GetWindowThreadProcessId(h, &pid);
+  HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!p)
+    return TRUE;
+  BOOL same = QueryFullProcessImageNameW(p, 0, path, &n) &&
+              !wcsicmp(client->path, path);
+  CloseHandle(p);
+  WINDOWPLACEMENT wp = {.length = sizeof(wp)};
+  if (!same || !GetWindowPlacement(h, &wp) || GetWindow(h, GW_OWNER))
+    return TRUE;
+  RECT r = wp.rcNormalPosition;
+  LONGLONG area = (LONGLONG)(r.right - r.left) * (r.bottom - r.top);
+  if (area > client->area) {
+    client->area = area;
+    client->main = h;
   }
-  if (argv)
-    LocalFree(argv);
-  return ok;
+  return TRUE;
+}
+static BOOL startClient(LPCWSTR path) {
+  LPCWSTR name = wcsrchr(path, L'\\');
+  if (!name || wcsicmp(name, L"\\Weixin.exe") || path[1] != L':' ||
+      path[2] != L'\\' || wcslen(path) >= MAX_PATH || wcschr(path, L'"'))
+    return FALSE;
+  ExistingClient client = {.path = path};
+  EnumWindows(findExistingClient, (LPARAM)&client);
+  if (client.main && IsWindow(client.main)) {
+    if (IsIconic(client.main) || !IsWindowVisible(client.main))
+      ShowWindowAsync(client.main, SW_RESTORE);
+    SetForegroundWindow(client.main);
+    return TRUE;
+  }
+  WCHAR dir[MAX_PATH], cmd[MAX_PATH + 32];
+  wcsncpy(dir, path, name - path);
+  dir[name - path] = 0;
+  swprintf(cmd, _countof(cmd), L"\"%ls\" --scene=desktop", path);
+  STARTUPINFOW si = {.cb = sizeof(si),
+                     .dwFlags = STARTF_USESHOWWINDOW,
+                     .wShowWindow = SW_SHOWNORMAL};
+  PROCESS_INFORMATION pi = {0};
+  if (!CreateProcessW(path, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi))
+    return FALSE;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return TRUE;
+}
+static BOOL launchWeixin(BOOL scene) {
+  int count = 0;
+  LPWSTR *args = CommandLineToArgvW(GetCommandLineW(), &count);
+  BOOL ok = !scene && args && count == 3 && startClient(args[2]);
+  if (args)
+    LocalFree(args);
+  if (ok)
+    return TRUE;
+  WCHAR path[MAX_PATH];
+  DWORD bytes = sizeof(path);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Tencent\\Weixin",
+                   L"InstallPath", RRF_RT_REG_SZ, NULL, path,
+                   &bytes) != ERROR_SUCCESS)
+    return FALSE;
+  size_t n = wcslen(path);
+  if (!n || n + 12 >= MAX_PATH)
+    return FALSE;
+  if (path[n - 1] != L'\\')
+    path[n++] = L'\\';
+  wcscpy(path + n, L"Weixin.exe");
+  return startClient(path);
 }
 int main(int argc, char **argv) {
   testing = argc > 1 && !strcmp(argv[1], "/test");
   // Forward every desktop click to Weixin, even if the tray is already running.
-  if (argc > 1 && !strcmp(argv[1], "/wechat") && !launchWeixin())
+  BOOL scene = argc > 1 && desktopScene(argv[1]);
+  if (argc > 1 && (scene || !strcmp(argv[1], "/wechat")) &&
+      !launchWeixin(scene))
     return 25;
   // Bound the working set on Windows systems that allow hard limits.
   SetProcessWorkingSetSizeEx(GetCurrentProcess(), 512 * 1024, 19 * 1024 * 1024,
